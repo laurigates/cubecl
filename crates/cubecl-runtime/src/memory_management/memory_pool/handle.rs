@@ -1,6 +1,6 @@
 use crate::memory_management::MemoryHandle;
 use alloc::sync::Arc;
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Managed Memory handle
 #[derive(Debug)]
@@ -27,26 +27,21 @@ impl Clone for ManagedMemoryHandle {
 
 /// Managed memory descriptor.
 ///
-/// The location is wrapped in `Cell` for interior mutability: multiple
-/// handles share the same descriptor via `Arc`, yet the memory management
-/// system needs to update the location after creation (e.g. during
-/// `reserve` / `bind`). All mutation happens on a single device thread,
-/// so `Cell` is safe — we just need `unsafe impl Sync` because `Cell`
-/// is `!Sync`.
-///
-/// An alternative would be `spin::Mutex<MemoryLocation>` which avoids the
-/// `unsafe impl Sync` at the cost of a lock on every access.
+/// The location is a packed `AtomicU64`: multiple handles share the same
+/// descriptor via `Arc`, the memory management system updates the location
+/// after creation (e.g. during `reserve` / `bind`), and the location is READ
+/// from other threads (the CUDA deferred-stream-dispatch thread resolves
+/// bindings via `find`). The previous `Cell<MemoryLocation>` +
+/// `unsafe impl Sync` relied on "all access happens on the device thread",
+/// which the dispatch-thread reads violate — an unsynchronized reader could
+/// see a torn or stale (uninitialized: pool 0 / page 0) location, surfacing
+/// as "Memory page 0 doesn't exist" under load. The atomic makes every read
+/// an untorn snapshot with Release/Acquire visibility, and the type is
+/// honestly `Send + Sync` with no unsafe impls.
 pub(crate) struct ManagedMemoryDescriptor {
     pub(crate) id: ManagedMemoryId,
-    location: Cell<MemoryLocation>,
+    location: AtomicU64,
 }
-
-// SAFETY: The channel requires ManagedMemoryHandle to be Send + Sync.
-// Cell is _not_ Sync, but, we know that we only access this from the device thread,
-// so we lie to the compiler and claim it is Sync. Other code must NOT rely on
-// ManagedMemoryDescriptor being Send + Sync.
-unsafe impl Send for ManagedMemoryDescriptor {}
-unsafe impl Sync for ManagedMemoryDescriptor {}
 
 impl core::fmt::Debug for ManagedMemoryDescriptor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -87,36 +82,39 @@ pub(crate) struct MemoryLocation {
 impl ManagedMemoryDescriptor {
     /// Update the memory location for the given [`ManagedMemoryId`].
     pub(crate) fn update_location(&self, location: MemoryLocation) {
-        self.location.set(location);
+        self.location.store(location.to_bits(), Ordering::Release);
     }
 
     /// Update only the slice position for the given [`ManagedMemoryId`].
+    ///
+    /// Mutations still happen on a single thread (the memory-management
+    /// side), so a load + store read-modify-write cannot lose a concurrent
+    /// update; the atomic exists so cross-thread READERS see untorn,
+    /// ordered snapshots.
     pub(crate) fn update_slice(&self, slice: u32) {
-        self.location.update(|mut loc| {
-            loc.slice = slice;
-            loc
-        });
+        let mut loc = MemoryLocation::from_bits(self.location.load(Ordering::Acquire));
+        loc.slice = slice;
+        self.location.store(loc.to_bits(), Ordering::Release);
     }
 
     /// Update only the memory page position for the given [`ManagedMemoryId`].
     pub fn update_page(&self, page: u16) {
-        self.location.update(|mut loc| {
-            loc.page = page;
-            loc
-        });
+        let mut loc = MemoryLocation::from_bits(self.location.load(Ordering::Acquire));
+        loc.page = page;
+        self.location.store(loc.to_bits(), Ordering::Release);
     }
 
     /// Retrieves the current location.
     pub(crate) fn location(&self) -> MemoryLocation {
-        self.location.get()
+        MemoryLocation::from_bits(self.location.load(Ordering::Acquire))
     }
 
     pub(crate) fn slice(&self) -> usize {
-        self.location.get().slice as usize
+        self.location().slice as usize
     }
 
     pub(crate) fn page(&self) -> usize {
-        self.location.get().page as usize
+        self.location().page as usize
     }
 }
 
@@ -140,6 +138,24 @@ impl MemoryLocation {
             init: 0,
         }
     }
+
+    /// Packs the location into a single word for atomic storage.
+    fn to_bits(self) -> u64 {
+        (self.pool as u64)
+            | ((self.page as u64) << 8)
+            | ((self.slice as u64) << 24)
+            | ((self.init as u64) << 56)
+    }
+
+    /// Unpacks a location packed by [`to_bits`](Self::to_bits).
+    fn from_bits(bits: u64) -> Self {
+        Self {
+            pool: (bits & 0xFF) as u8,
+            page: ((bits >> 8) & 0xFFFF) as u16,
+            slice: ((bits >> 24) & 0xFFFF_FFFF) as u32,
+            init: ((bits >> 56) & 0xFF) as u8,
+        }
+    }
 }
 
 impl ManagedMemoryHandle {
@@ -150,7 +166,7 @@ impl ManagedMemoryHandle {
         Self {
             descriptor: Arc::new(ManagedMemoryDescriptor {
                 id: ManagedMemoryId { value },
-                location: Cell::new(MemoryLocation::uninit()),
+                location: AtomicU64::new(MemoryLocation::uninit().to_bits()),
             }),
             handle_count: Arc::new(()),
         }
