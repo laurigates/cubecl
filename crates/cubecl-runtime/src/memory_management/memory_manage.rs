@@ -217,6 +217,7 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
                 let mut current = max_page;
                 let mut max_sizes = vec![];
                 let mut page_sizes = vec![];
+                let mut base = pools.len() as u32;
 
                 while current >= 32 * MB {
                     current /= 4;
@@ -224,17 +225,9 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
                     // Make sure every pool has an aligned size.
                     current = current.next_multiple_of(memory_alignment);
 
-                    // Allow a slice to fill its whole page. The previous
-                    // max_slice = page / 2^base fractions meant a tensor just
-                    // over a class's slice cap skipped to a page 4x (or, past
-                    // the last class, max_page/page-size times) larger — e.g.
-                    // a 906 MB tensor forced a whole max_page (~6.3 GB on a
-                    // 24 GB card) allocation because the 1.6 GB class capped
-                    // slices at 788 MB. Full-page slices route every tensor
-                    // to the smallest page that fits it; smaller tensors
-                    // still pack multiple slices per page via try_reserve.
-                    max_sizes.push(current);
+                    max_sizes.push(current / 2u64.pow(base));
                     page_sizes.push(current);
+                    base += 1;
                 }
 
                 max_sizes.reverse();
@@ -499,33 +492,66 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
             },
         );
 
-        // Find first pool that fits this allocation
-        let pool = self
+        // Find first pool that fits this allocation. Index-based so the
+        // `&mut self.pools` borrow is released before a possible `self.cleanup`.
+        let pool_index = self
             .pools
-            .iter_mut()
-            .find(|p| p.accept(size))
+            .iter()
+            .position(|p| p.accept(size))
             .ok_or(IoError::BufferTooBig {
                 size,
                 backtrace: BackTrace::capture(),
             })?;
 
-        if let Some(slice) = pool.try_reserve(size) {
+        if let Some(slice) = self.pools[pool_index].try_reserve(size) {
             return Ok(slice);
         }
 
-        let allocated = pool.alloc(&mut self.storage, size);
-
-        self.logger.log_memory(
-            |level| matches!(level, MemoryLogLevel::Full),
-            || {
-                format!(
-                    "[{}], Allocated a new memory page, current usage: \n{}",
-                    self.name, self
-                )
-            },
-        );
-
-        allocated
+        // First allocation attempt. On failure, reclaim every fully-free page
+        // across all pools and retry ONCE before surfacing the OOM — mirroring
+        // a caching allocator's "empty the cache on malloc failure, then retry".
+        //
+        // Why this is needed on CUDA specifically: SlicedPool::cleanup only
+        // returns pages to the driver on the EXPLICIT path (`if !explicit
+        // return`), and cubecl-cuda — unlike cubecl-wgpu, which calls
+        // `memory_cleanup(false)` on every submit — never invokes cleanup on
+        // the healthy hot path (only in `flush_errors` after an error already
+        // fired). So within a single kernel-heavy step (e.g. a QLoRA forward
+        // that transiently dequantizes ~260 frozen weights, dropping each
+        // immediately), the freed transient pages are never handed back and
+        // reserved memory ratchets up across size classes until cuMemAlloc
+        // fails — even though the live working set fits. cleanup(true) skips
+        // the live base pages (ref-count > 0) and returns only the dropped
+        // transients, so the retry succeeds. It fires only under genuine
+        // allocation pressure, so the common same-size-reuse path is untouched.
+        match self.pools[pool_index].alloc(&mut self.storage, size) {
+            Ok(allocated) => {
+                self.logger.log_memory(
+                    |level| matches!(level, MemoryLogLevel::Full),
+                    || {
+                        format!(
+                            "[{}], Allocated a new memory page, current usage: \n{}",
+                            self.name, self
+                        )
+                    },
+                );
+                Ok(allocated)
+            }
+            Err(first_err) => {
+                self.logger.log_memory(
+                    |level| !matches!(level, MemoryLogLevel::Disabled),
+                    || {
+                        format!(
+                            "[{}] Allocation of {} failed ({first_err:?}); reclaiming free pages and retrying",
+                            self.name,
+                            BytesFormat::new(size),
+                        )
+                    },
+                );
+                self.cleanup(true);
+                self.pools[pool_index].alloc(&mut self.storage, size)
+            }
+        }
     }
 
     /// Fetch the storage used by the memory manager.

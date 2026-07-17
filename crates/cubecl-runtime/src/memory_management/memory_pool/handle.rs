@@ -1,5 +1,11 @@
 use crate::memory_management::MemoryHandle;
 use alloc::sync::Arc;
+// UPSTREAM FOLLOW-UP: bare `core::sync::atomic::AtomicU64` is absent on the
+// exotic no_std targets that have pointer-width but not 64-bit atomics (e.g.
+// thumbv7em-none-eabi, riscv32imac). Every real GPU-runtime target (x86_64,
+// aarch64, wasm32, armv7hf) has it, so this is fine for the fork; before
+// upstreaming, switch to `portable_atomic::AtomicU64` (as cubecl-ir already
+// does) and add portable-atomic as a direct dep to restore those targets.
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Managed Memory handle
