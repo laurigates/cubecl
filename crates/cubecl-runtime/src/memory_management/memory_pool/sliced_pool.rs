@@ -8,10 +8,17 @@ use crate::{
 };
 use alloc::vec::Vec;
 use core::fmt::Display;
+use cubecl_common::backtrace::BackTrace;
 
+/// Pages are stored in stable slots: deallocating a page leaves a `None`
+/// tombstone instead of compacting the vector, so a page index recorded in a
+/// binding's descriptor stays valid for the lifetime of the pool (see
+/// `ExclusiveMemoryPool` for the stale-index failure the previous
+/// drain-and-renumber cleanup caused). Tombstoned slots are reused by later
+/// allocations; a fully-free page has no live slices, so reuse cannot alias
+/// an outstanding binding.
 pub struct SlicedPool {
-    pages: Vec<(MemoryPage, StorageId)>,
-    pages_tmp: Vec<(MemoryPage, StorageId)>,
+    pages: Vec<Option<(MemoryPage, StorageId)>>,
     page_size: u64,
     alignment: u64,
     max_alloc_size: u64,
@@ -22,7 +29,6 @@ impl SlicedPool {
     pub fn new(page_size: u64, max_slice_size: u64, alignment: u64, pool_pos: u8) -> Self {
         Self {
             pages: Vec::new(),
-            pages_tmp: Vec::new(),
             page_size,
             alignment,
             max_alloc_size: max_slice_size,
@@ -44,12 +50,20 @@ impl MemoryPool for SlicedPool {
     }
 
     fn find(&self, binding: &super::ManagedMemoryBinding) -> Result<&Slice, IoError> {
-        let (page, _) = &self.pages[binding.descriptor().page()];
+        let page_index = binding.descriptor().page();
+        let (page, _) = self
+            .pages
+            .get(page_index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: alloc::format!("Memory page {} doesn't exist", page_index).into(),
+            })?;
         page.find(binding)
     }
 
     fn try_reserve(&mut self, size: u64) -> Option<super::ManagedMemoryHandle> {
-        for (page, _) in self.pages.iter_mut() {
+        for (page, _) in self.pages.iter_mut().flatten() {
             page.coalesce();
             if let Some(handle) = page.try_reserve(size) {
                 return Some(handle);
@@ -71,12 +85,25 @@ impl MemoryPool for SlicedPool {
         let storage = storage.alloc(self.page_size)?;
 
         let storage_id = storage.id;
+
+        // Reuse a tombstoned slot when one exists so indices stay dense-ish
+        // without ever moving a live page.
+        let idx = self
+            .pages
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.pages.len());
+
         let mut location_base = self.location_base;
-        location_base.page = self.pages.len() as u16;
+        location_base.page = idx as u16;
 
         let mut page = MemoryPage::new(storage, self.alignment, location_base);
         let returned = page.try_reserve(size);
-        self.pages.push((page, storage_id));
+        if idx == self.pages.len() {
+            self.pages.push(Some((page, storage_id)));
+        } else {
+            self.pages[idx] = Some((page, storage_id));
+        }
 
         Ok(returned.expect("effective_size to be smaller than page_size"))
     }
@@ -89,7 +116,7 @@ impl MemoryPool for SlicedPool {
             bytes_reserved: 0,
         };
 
-        for (page, _) in self.pages.iter() {
+        for (page, _) in self.pages.iter().flatten() {
             let current = page.memory_usage();
             usage = usage.combine(current);
         }
@@ -111,20 +138,19 @@ impl MemoryPool for SlicedPool {
             return;
         }
 
-        for (mut page, id) in self.pages.drain(..) {
+        for slot in self.pages.iter_mut() {
+            let Some((page, id)) = slot else { continue };
             page.coalesce();
             let summary = page.summary(false);
 
+            // A fully-free page is returned to the driver; its slot keeps its
+            // index as a tombstone so surviving pages never move and binding
+            // descriptors stay valid.
             if summary.amount_free == summary.amount_total {
-                storage.dealloc(id);
-            } else {
-                let page_pos = self.pages_tmp.len() as u16;
-                page.update_page(page_pos);
-                self.pages_tmp.push((page, id));
+                storage.dealloc(*id);
+                *slot = None;
             }
         }
-
-        core::mem::swap(&mut self.pages, &mut self.pages_tmp);
     }
 
     /// Binds a user defined [`ManagedMemoryHandle`] to a slice in this memory pool.
@@ -134,7 +160,15 @@ impl MemoryPool for SlicedPool {
         assigned: ManagedMemoryHandle,
         cursor: u64,
     ) -> Result<(), IoError> {
-        let (page, _) = &mut self.pages[reserved.descriptor().page()];
+        let page_index = reserved.descriptor().page();
+        let (page, _) = self
+            .pages
+            .get_mut(page_index)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: alloc::format!("Memory page {} doesn't exist", page_index).into(),
+            })?;
 
         page.bind(reserved, assigned, cursor)?;
 
@@ -144,7 +178,7 @@ impl MemoryPool for SlicedPool {
 
 impl Display for SlicedPool {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.pages.is_empty() {
+        if self.pages.iter().flatten().next().is_none() {
             return Ok(());
         }
 
@@ -154,7 +188,7 @@ impl Display for SlicedPool {
             BytesFormat::new(self.max_alloc_size)
         ))?;
 
-        for (page, id) in self.pages.iter() {
+        for (page, id) in self.pages.iter().flatten() {
             let summary = page.summary(false);
             f.write_fmt(format_args!(
                 "   - Page {id} num_slices={} =>",
