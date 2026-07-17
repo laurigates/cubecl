@@ -14,9 +14,17 @@ use super::{ManagedMemoryBinding, ManagedMemoryHandle, MemoryPool, Slice, calcul
 /// - Only one slice is supported per page, due to the limitations in WGPU where each buffer should only bound with
 ///   either read only or `read_write` slices but not a mix of both.
 /// - The pool uses a ring buffer to efficiently manage and reuse pages.
+///
+/// Pages are stored in stable slots: deallocating a page leaves a `None`
+/// tombstone instead of compacting the vector, so a page index recorded in a
+/// binding's descriptor stays valid for the lifetime of the pool. The previous
+/// drain-and-renumber cleanup left bindings whose descriptor had diverged from
+/// the page's current handle pointing at stale indices ("Memory page N doesn't
+/// exist" panics under pool pressure). Tombstoned slots are reused by later
+/// allocations; a freed page has no live handles (that is the dealloc
+/// criterion), so slot reuse cannot alias an outstanding binding.
 pub struct ExclusiveMemoryPool {
-    pages: Vec<MemoryPage>,
-    pages_tmp: Vec<MemoryPage>,
+    pages: Vec<Option<MemoryPage>>,
     alignment: u64,
     dealloc_period: u64,
     last_dealloc_check: u64,
@@ -32,14 +40,14 @@ impl core::fmt::Display for ExclusiveMemoryPool {
             BytesFormat::new(self.max_alloc_size)
         ))?;
 
-        for page in self.pages.iter() {
+        for page in self.pages.iter().flatten() {
             let is_free = page.slice.is_free();
             let size = BytesFormat::new(page.slice.effective_size());
 
             f.write_fmt(format_args!("   - Page {size} is_free={is_free}\n"))?;
         }
 
-        if !self.pages.is_empty() {
+        if self.pages.iter().flatten().next().is_some() {
             f.write_fmt(format_args!("\n{}\n", self.get_memory_usage()))?;
         }
 
@@ -70,7 +78,6 @@ impl ExclusiveMemoryPool {
 
         Self {
             pages: Vec::new(),
-            pages_tmp: Vec::new(),
             alignment,
             dealloc_period,
             last_dealloc_check: 0,
@@ -86,6 +93,7 @@ impl ExclusiveMemoryPool {
         // Return the smallest free page that fits.
         self.pages
             .iter_mut()
+            .flatten()
             .filter(|page| page.alloc_size >= size && page.slice.is_free())
             .min_by_key(|page| page.free_count)
     }
@@ -109,16 +117,28 @@ impl ExclusiveMemoryPool {
         slice.storage.utilization = StorageUtilization { offset: 0, size };
         slice.padding = padding;
 
-        self.pages.push(MemoryPage {
+        let page = MemoryPage {
             slice,
             alloc_size,
             // Start the allocation at 'almost ready to free'. Every use will decrement this.
             // This means allocations start as "suspected as unused" and over time will be kept for longer.
             free_count: ALLOC_AFTER_FREE - 1,
-        });
+        };
 
-        let idx = self.pages.len() - 1;
-        Ok((idx, &mut self.pages[idx]))
+        // Reuse a tombstoned slot when one exists so indices stay dense-ish
+        // without ever moving a live page.
+        let idx = match self.pages.iter().position(Option::is_none) {
+            Some(idx) => {
+                self.pages[idx] = Some(page);
+                idx
+            }
+            None => {
+                self.pages.push(Some(page));
+                self.pages.len() - 1
+            }
+        };
+
+        Ok((idx, self.pages[idx].as_mut().expect("slot just filled")))
     }
 }
 
@@ -176,6 +196,7 @@ impl MemoryPool for ExclusiveMemoryPool {
         let used_slices: Vec<_> = self
             .pages
             .iter()
+            .flatten()
             .filter(|page| !page.slice.is_free())
             .collect();
 
@@ -186,7 +207,7 @@ impl MemoryPool for ExclusiveMemoryPool {
                 .map(|page| page.slice.storage.size())
                 .sum(),
             bytes_padding: used_slices.iter().map(|page| page.slice.padding).sum(),
-            bytes_reserved: self.pages.iter().map(|page| page.alloc_size).sum(),
+            bytes_reserved: self.pages.iter().flatten().map(|page| page.alloc_size).sum(),
         }
     }
 
@@ -202,27 +223,21 @@ impl MemoryPool for ExclusiveMemoryPool {
         if explicit || alloc_nr - self.last_dealloc_check >= check_period {
             self.last_dealloc_check = alloc_nr;
 
-            for mut page in self.pages.drain(..) {
+            for slot in self.pages.iter_mut() {
+                let Some(page) = slot else { continue };
                 if page.slice.is_free() {
                     page.free_count += 1;
 
                     // If free found is sufficiently high (ie. we've seen this alloc as free multiple times,
-                    // without it being used in the meantime), deallocate it.
+                    // without it being used in the meantime), deallocate it. The
+                    // slot keeps its index as a tombstone — surviving pages
+                    // never move, so binding descriptors stay valid.
                     if page.free_count >= ALLOC_AFTER_FREE || explicit {
                         storage.dealloc(page.slice.storage.id);
-                        continue;
+                        *slot = None;
                     }
                 }
-
-                let page_index = self.pages_tmp.len();
-                page.slice
-                    .handle
-                    .descriptor()
-                    .update_page(page_index as u16);
-                self.pages_tmp.push(page);
             }
-
-            core::mem::swap(&mut self.pages, &mut self.pages_tmp);
         }
     }
 
@@ -233,7 +248,15 @@ impl MemoryPool for ExclusiveMemoryPool {
         cursor: u64,
     ) -> Result<(), IoError> {
         let id_old = old.descriptor();
-        let page = &mut self.pages[id_old.page()];
+        let page_index = id_old.page();
+        let page = self
+            .pages
+            .get_mut(page_index)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: alloc::format!("Memory page {} doesn't exist", page_index).into(),
+            })?;
         new.descriptor().update_location(id_old.location());
 
         page.slice.handle = new;
@@ -249,6 +272,7 @@ impl MemoryPool for ExclusiveMemoryPool {
         let page = self
             .pages
             .get(page_index)
+            .and_then(Option::as_ref)
             .ok_or_else(|| IoError::NotFound {
                 backtrace: BackTrace::capture(),
                 reason: alloc::format!("Memory page {} doesn't exist", page_index).into(),
