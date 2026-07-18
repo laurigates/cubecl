@@ -95,10 +95,17 @@ impl EventStreamBackend for CudaStreamBackend {
     }
 
     fn handle_cursor(stream: &Self::Stream, binding: &Binding) -> u64 {
+        // A stale cross-stream cursor binding (its page was reclaimed by a
+        // cleanup under pool pressure) is not fatal: the cursor only decides
+        // whether this stream must wait for another. On a miss, return u64::MAX
+        // so the caller always errs toward ADDING the wait — worst case a
+        // redundant sync, never a skipped one that would read a half-written
+        // buffer. Was `.unwrap()`, which aborted the dispatch thread with
+        // "Memory page N doesn't exist" (tracel-ai/cubecl#1401, #1384).
         stream
             .memory_management_gpu
             .get_cursor(binding.memory.clone())
-            .unwrap()
+            .unwrap_or(u64::MAX)
     }
 
     fn is_healthy(stream: &Self::Stream) -> bool {
