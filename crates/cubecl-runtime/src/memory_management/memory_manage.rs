@@ -415,7 +415,21 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
 
         let slice = pool.find(&binding)?;
 
-        assert_eq!(slice.handle.descriptor(), binding.descriptor());
+        // A diverged binding must fail gracefully as NotFound, never resolve to
+        // the wrong survivor's slice. After a `cleanup` reclaims a fully-free
+        // page under pool pressure, a cross-stream cursor can keep an OLD binding
+        // alive whose page slot was since reused/rebound to a different handle;
+        // the tombstone pool guarantees `pool.find` returns either the right live
+        // page or a `None` slot (already NotFound), so the only remaining stale
+        // case is a live page whose handle diverged from this binding. Reject it
+        // as NotFound (was `assert_eq!`, which aborted the dispatch thread — see
+        // tracel-ai/cubecl#1384) so callers that can recover (cursor sync) do.
+        if slice.handle.descriptor() != binding.descriptor() {
+            return Err(IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: "Stale binding: page rebound to a different handle".into(),
+            });
+        }
 
         Ok(slice)
     }
