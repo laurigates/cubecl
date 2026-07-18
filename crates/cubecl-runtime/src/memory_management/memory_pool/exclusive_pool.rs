@@ -281,3 +281,80 @@ impl MemoryPool for ExclusiveMemoryPool {
         Ok(&page.slice)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::IoError;
+    use crate::storage::BytesStorage;
+
+    const ALIGN: u64 = 32;
+    const MAX: u64 = 1024;
+
+    /// Regression for the CUDA reclaim race (issue laurigates/cubecl#2, upstream
+    /// tracel-ai/cubecl#1401 / #1384).
+    ///
+    /// Reproduces the *pool-layer mechanism* behind the reported panic, without
+    /// CUDA: an OOM reclaim (`cleanup(explicit=true)`, as
+    /// `MemoryManagement::reserve` invokes it) tombstones a fully-free page, and
+    /// a surviving binding to that page index then resolves to
+    /// [`IoError::NotFound`] — never a wrong slice, never a panic. The CUDA
+    /// server must translate that `NotFound` into a recoverable stream error
+    /// (see `cubecl-cuda` `launch_checked`), which is the on-GPU half of the
+    /// fix and is validated on hardware.
+    ///
+    /// Note on the setup: a page can only be `is_free()` while a binding still
+    /// points at its slot if the slot was rebound to a *new* descriptor — a
+    /// same-descriptor binding holds the `Arc` that `is_free()` counts, so it
+    /// would keep the page non-free (see `handle.rs`). The `bind()` step below
+    /// is therefore load-bearing, not incidental.
+    #[test_log::test]
+    fn reclaim_tombstones_page_referenced_by_stale_binding() {
+        let mut storage = BytesStorage::default();
+        let mut pool = ExclusiveMemoryPool::new(MAX, ALIGN, u64::MAX, 0);
+
+        // Allocate page 0; its occupant is descriptor D1 (held by `h1`).
+        let h1 = pool.alloc(&mut storage, 512).unwrap();
+
+        // Rebind the slot to a NEW occupant D2 at stream cursor 5, keeping the
+        // OLD binding (D1) alive — as an in-flight kernel holds a binding to a
+        // page whose slot has since been reused.
+        let h2 = ManagedMemoryHandle::new();
+        pool.bind(h1.clone(), h2.clone(), 5).unwrap();
+        let stale = h1.binding(); // ManagedMemoryBinding on D1, page index 0.
+        drop(h2); // D2 now held only by slice.handle -> the page is free.
+        assert!(
+            pool.pages[0].as_ref().unwrap().slice.is_free(),
+            "page must be free for the reclaim to consider it"
+        );
+
+        // The OOM reclaim path: `MemoryManagement::reserve` calls this on the
+        // first alloc failure.
+        pool.cleanup(&mut storage, 1, true);
+        assert!(pool.pages[0].is_none(), "free page was tombstoned");
+
+        // The still-queued kernel resolves its binding -> the panic source.
+        // The pool returns a graceful NotFound (the CUDA server must not
+        // `.expect()` on it).
+        assert!(
+            matches!(pool.find(&stale), Err(IoError::NotFound { .. })),
+            "stale binding must resolve to NotFound, not a wrong slice or panic"
+        );
+    }
+
+    /// A fully-free page with NO surviving binding is the ordinary reclaim
+    /// target: `cleanup(explicit=true)` returns it to the driver and tombstones
+    /// the slot. Guards against a fix that over-corrects and stops reclaiming.
+    #[test_log::test]
+    fn reclaim_frees_unreferenced_page() {
+        let mut storage = BytesStorage::default();
+        let mut pool = ExclusiveMemoryPool::new(MAX, ALIGN, u64::MAX, 0);
+
+        let h1 = pool.alloc(&mut storage, 512).unwrap();
+        assert!(pool.pages[0].is_some());
+        drop(h1); // no binding survives -> page is free and unreferenced.
+
+        pool.cleanup(&mut storage, 1, true);
+        assert!(pool.pages[0].is_none(), "unreferenced free page reclaimed");
+    }
+}

@@ -121,7 +121,16 @@ impl ComputeServer for CudaServer {
             Err(err) => unreachable!("{err:?}"),
         };
 
-        let reserved = command.reserve(size).unwrap();
+        // Reserve can fail (OOM after the reclaim-and-retry, or a
+        // reclaim-tombstoned page). Record the error on the stream rather than
+        // aborting the device thread with `.unwrap()` (tracel-ai/cubecl#1401).
+        let reserved = match command.reserve(size) {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                command.error(err.into());
+                return;
+            }
+        };
         command.bind(reserved, memory);
     }
 
@@ -693,20 +702,23 @@ impl CudaServer {
             (None, handle)
         };
 
+        // A binding may resolve to NotFound if a reclaim under pool pressure
+        // tombstoned its page while a still-queued kernel held it
+        // (tracel-ai/cubecl#1384 / #1401). Propagate as a recoverable
+        // ServerError — `launch` records it on the stream and aborts this
+        // launch — instead of `.expect()`-aborting the whole device thread.
         let mut resources = bindings
             .tensor_maps
             .iter()
             .map(|it| it.binding.clone())
             .chain(bindings.buffers)
-            .map(|binding| command.resource(binding).expect("Resource to exist."))
-            .collect::<Vec<_>>();
+            .map(|binding| command.resource(binding))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut tensor_maps = Vec::with_capacity(bindings.tensor_maps.len());
 
         for TensorMapBinding { map, binding } in bindings.tensor_maps.into_iter() {
-            let resource = command
-                .resource(binding)
-                .expect("Tensor map resource exists.");
+            let resource = command.resource(binding)?;
             let device_ptr = resource.ptr as *mut c_void;
 
             let mut map_ptr = MaybeUninit::zeroed();
@@ -861,11 +873,9 @@ impl CudaServer {
             tensor_maps.push(binding);
         }
 
-        resources.extend(
-            info_binding
-                .into_iter()
-                .map(|s| command.resource(s.binding()).expect("Resource to exist")),
-        );
+        for s in info_binding.into_iter() {
+            resources.push(command.resource(s.binding())?);
+        }
 
         command.kernel(
             kernel_id,
